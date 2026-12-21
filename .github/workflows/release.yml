@@ -1,0 +1,155 @@
+name: release
+
+# Reusable release. Build once, attest, promote the SAME artifact through test to production.
+# "Deploy" is simulated: install the built wheel in a clean venv and run the smoke check.
+# Environments (test, production) and their required reviewers are configured in the caller repo.
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.12"
+      simulate-failure:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.wheel.outputs.sha256 }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Build wheel once
+        id: wheel
+        run: |
+          if [ -e setup.py ]; then echo "setup.py is not allowed"; exit 1; fi
+          python -m pip install --no-cache-dir build
+          python -m build --wheel --outdir dist
+          echo "sha256=$(sha256sum dist/*.whl | cut -d" " -f1)" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  deploy-test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: test
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SIGNER_WORKFLOW: vijay-ai-lab/ai-sdlc-framework/.github/workflows/release.yml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: main
+          path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Verify digest recorded at build
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+        run: echo "$EXPECTED  $(ls dist/*.whl)" | sha256sum -c
+      - name: Deploy and smoke test
+        run: bash framework/checks/deploy.sh dist/*.whl
+
+  deploy-production:
+    needs: [build, deploy-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SIGNER_WORKFLOW: vijay-ai-lab/ai-sdlc-framework/.github/workflows/release.yml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: main
+          path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Verify digest recorded at build
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+        run: echo "$EXPECTED  $(ls dist/*.whl)" | sha256sum -c
+      - name: Deploy and smoke test
+        env:
+          SIMULATE_FAILURE: ${{ inputs.simulate-failure }}
+        run: |
+          bash framework/checks/deploy.sh dist/*.whl
+          if [ "$SIMULATE_FAILURE" = "true" ]; then echo "rollback drill: forced failure"; exit 1; fi
+      - name: Record as last known good
+        run: gh release create "prod-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" dist/*.whl --repo "$REPO" --target "$GITHUB_SHA" --title "Production ${GITHUB_RUN_NUMBER}" --notes "Deployed and smoke tested"
+
+  rollback:
+    needs: deploy-production
+    if: ${{ failure() && needs.deploy-production.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SIGNER_WORKFLOW: vijay-ai-lab/ai-sdlc-framework/.github/workflows/release.yml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: main
+          path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Redeploy the last known good release
+        run: |
+          tag=$(gh release list --repo "$REPO" --limit 50 --json tagName -q '[.[] | select(.tagName | startswith("prod-"))][0].tagName // empty')
+          if [ -z "$tag" ]; then echo "no previous production release to roll back to"; exit 1; fi
+          gh release download "$tag" --repo "$REPO" --pattern '*.whl' --dir previous
+          bash framework/checks/deploy.sh previous/*.whl
+          echo "Rolled back to $tag" >> "$GITHUB_STEP_SUMMARY"

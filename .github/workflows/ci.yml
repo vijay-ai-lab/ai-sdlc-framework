@@ -1,0 +1,147 @@
+name: ci
+
+# Reusable CI. Callers: uses: vijay-ai-lab/ai-sdlc-framework/.github/workflows/ci.yml@main
+# Design: tools decide, no LLM in the verdict path. Tests run in a container with no network,
+# no secrets and a read-only source mount.
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.12"
+      min-coverage:
+        type: number
+        default: 80
+      max-changed-lines:
+        type: number
+        default: 400
+      intent-approvers:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - run: |
+          python -m pip install --no-cache-dir --only-binary=:all: -r requirements-dev.lock
+      - name: Lint and format check
+        run: |
+          ruff check --config pyproject.toml .
+          ruff format --config pyproject.toml --check .
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Dependency vulnerability audit
+        run: |
+          python -m pip install --no-cache-dir pip-audit
+          pip-audit --disable-pip --no-deps -r requirements-dev.lock
+
+  verify-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: main
+          path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Fetch dependencies (the only step with network access)
+        working-directory: app
+        run: |
+          python -m pip download --no-cache-dir --only-binary=:all: -r requirements-dev.lock -d wheelhouse
+      - name: Run tests in the sandbox (no network, no secrets, read-only source)
+        env:
+          MIN_COVERAGE: ${{ inputs.min-coverage }}
+          PY_IMAGE: python:${{ inputs.python-version }}-slim
+        run: |
+          docker run --rm \
+            --network none --read-only --tmpfs /tmp:rw,exec,size=512m \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --memory 1g --cpus 1 --pids-limit 256 \
+            --user 1000:1000 \
+            -e HOME=/tmp -e EXPECT_SANDBOX=1 -e PYTHONDONTWRITEBYTECODE=1 \
+            -e COVERAGE_FILE=/tmp/.coverage -e MIN_COVERAGE \
+            -v "$PWD/app:/work:ro" -v "$PWD/framework/checks:/checks:ro" -w /work \
+            "$PY_IMAGE" \
+            bash -c 'pip install --no-cache-dir --no-index --find-links wheelhouse --target /tmp/deps -r requirements-dev.lock && PYTHONPATH=/tmp/deps python /checks/run_tests.py'
+
+  traceability:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: main
+          path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Acceptance criteria are approved and tested
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APPROVERS: ${{ inputs.intent-approvers }}
+        run: python framework/checks/traceability.py app/tests
+
+  pr-size:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: app
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: main
+          path: framework
+      - name: PR size norm
+        working-directory: app
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MAX_LINES: ${{ inputs.max-changed-lines }}
+        run: python3 -I ../framework/checks/pr_size.py
