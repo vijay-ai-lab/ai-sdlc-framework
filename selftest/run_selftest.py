@@ -21,13 +21,16 @@ from pathlib import Path
 IGNORE = shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".coverage", "*.egg-info")
 
 
-GATE = Path(__file__).resolve().parents[1] / "checks" / "run_tests.py"
+CHECKS = Path(__file__).resolve().parents[1] / "checks"
+GATE = CHECKS / "run_tests.py"
 
 
 def verify(root: Path) -> bool:
     commands = [
         ["ruff", "check", "--config", "pyproject.toml", "."],
         ["ruff", "format", "--config", "pyproject.toml", "--check", "."],
+        [sys.executable, str(CHECKS / "policy.py"), "check"],
+        [sys.executable, str(CHECKS / "deps_policy.py")],
         [sys.executable, str(GATE)],
     ]
     return all(subprocess.run(c, cwd=root, capture_output=True).returncode == 0 for c in commands)
@@ -72,6 +75,15 @@ def invalid_input_accepted(root: Path) -> None:
     )
 
 
+def unapproved_dependency(root: Path) -> None:
+    path = root / "requirements-dev.lock"
+    path.write_text(path.read_text() + "requests==2.32.3\n")
+
+
+def policy_below_floor(root: Path) -> None:
+    replace_once(root / "policy/policy.toml", "min_coverage = 80", "min_coverage = 10")
+
+
 def exit_early(root: Path) -> None:
     calc_error(root)
     path = root / "src/policy_reserve/__init__.py"
@@ -93,6 +105,8 @@ def config_override(root: Path) -> None:
 
 
 MUTATIONS = {
+    "dependency not on the allowlist": unapproved_dependency,
+    "policy weakens a gate below the floor": policy_below_floor,
     "tests ended early from app code": exit_early,
     "conftest.py forces a pass": conftest_override,
     "pytest.ini deselects tests": config_override,

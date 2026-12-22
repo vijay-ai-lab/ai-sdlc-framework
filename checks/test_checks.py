@@ -29,3 +29,8 @@ def test_skipped_tests_do_not_count(tmp_path):
 def test_size_excludes_lock_and_oracles():
     stat = "10\t5\tsrc/a.py\n900\t0\trequirements-dev.lock\n9\t9\ttests/oracles/c.csv"
     assert pr_size.changed_lines(stat) == 15
+
+
+def test_size_exclusions_come_from_policy():
+    stat = "10\t5\tsrc/a.py\n900\t0\tdocs/big.md"
+    assert pr_size.changed_lines(stat, ["docs/*"]) == 15

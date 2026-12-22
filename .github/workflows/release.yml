@@ -1,6 +1,6 @@
 name: release
 
-# Reusable release. Build once, attest, promote the SAME artifact through test to production.
+# Reusable release (callers pin it by commit sha). Build once, attest, promote the SAME artifact through test to production.
 # "Deploy" is simulated: install the built wheel in a clean venv and run the smoke check.
 # Environments (test, production) and their required reviewers are configured in the caller repo.
 
@@ -18,6 +18,37 @@ permissions:
   contents: read
 
 jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      smoke_module: ${{ steps.p.outputs.smoke_module }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: ${{ github.job_workflow_sha }}
+          path: framework
+      - name: Framework checkout must be the pinned commit
+        env:
+          PINNED: ${{ github.job_workflow_sha }}
+        run: |
+          test -n "$PINNED" || { echo "job_workflow_sha is empty: cannot prove the framework commit"; exit 1; }
+          actual="$(git -C framework rev-parse HEAD)"
+          test "$actual" = "$PINNED" || { echo "framework is at $actual, expected $PINNED"; exit 1; }
+          echo "framework pinned at $actual"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Read and validate the policy
+        id: p
+        run: python3 -I framework/checks/policy.py resolve app >> "$GITHUB_OUTPUT"
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -52,7 +83,7 @@ jobs:
           if-no-files-found: error
 
   deploy-test:
-    needs: build
+    needs: [policy, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: test
@@ -63,12 +94,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       SIGNER_WORKFLOW: vijay-ai-lab/ai-sdlc-framework/.github/workflows/release.yml
+      SMOKE_MODULE: ${{ needs.policy.outputs.smoke_module }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: main
+          ref: ${{ github.job_workflow_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
@@ -85,7 +117,7 @@ jobs:
         run: bash framework/checks/deploy.sh dist/*.whl
 
   deploy-production:
-    needs: [build, deploy-test]
+    needs: [policy, build, deploy-test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
@@ -96,12 +128,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       SIGNER_WORKFLOW: vijay-ai-lab/ai-sdlc-framework/.github/workflows/release.yml
+      SMOKE_MODULE: ${{ needs.policy.outputs.smoke_module }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: main
+          ref: ${{ github.job_workflow_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
@@ -124,7 +157,7 @@ jobs:
         run: gh release create "prod-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" dist/*.whl --repo "$REPO" --target "$GITHUB_SHA" --title "Production ${GITHUB_RUN_NUMBER}" --notes "Deployed and smoke tested"
 
   rollback:
-    needs: deploy-production
+    needs: [policy, deploy-production]
     if: ${{ failure() && needs.deploy-production.result == 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -136,12 +169,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       SIGNER_WORKFLOW: vijay-ai-lab/ai-sdlc-framework/.github/workflows/release.yml
+      SMOKE_MODULE: ${{ needs.policy.outputs.smoke_module }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: main
+          ref: ${{ github.job_workflow_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
