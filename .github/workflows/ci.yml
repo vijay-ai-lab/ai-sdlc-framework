@@ -1,8 +1,9 @@
 name: ci
 
-# Reusable CI. Callers: uses: vijay-ai-lab/ai-sdlc-framework/.github/workflows/ci.yml@main
-# Design: tools decide, no LLM in the verdict path. Tests run in a container with no network,
-# no secrets and a read-only source mount.
+# Reusable CI. Callers pin it: uses: vijay-ai-lab/ai-sdlc-framework/.github/workflows/ci.yml@<commit sha>
+# Design: tools decide, no LLM in the verdict path. Per-app values come from policy/policy.toml,
+# read from the PR's BASE commit so a PR cannot loosen its own gates. Framework scripts are
+# checked out at the same commit as this workflow file.
 
 on:
   workflow_call:
@@ -10,20 +11,54 @@ on:
       python-version:
         type: string
         default: "3.12"
-      min-coverage:
-        type: number
-        default: 80
-      max-changed-lines:
-        type: number
-        default: 400
-      intent-approvers:
-        type: string
-        required: true
 
 permissions:
   contents: read
 
 jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      min_coverage: ${{ steps.p.outputs.min_coverage }}
+      max_lines: ${{ steps.p.outputs.max_lines }}
+      approvers: ${{ steps.p.outputs.approvers }}
+      package: ${{ steps.p.outputs.package }}
+      oracle_csv: ${{ steps.p.outputs.oracle_csv }}
+      oracle_prefix: ${{ steps.p.outputs.oracle_prefix }}
+      size_exclude: ${{ steps.p.outputs.size_exclude }}
+      dep_files: ${{ steps.p.outputs.dep_files }}
+      dep_allowed: ${{ steps.p.outputs.dep_allowed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: app
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: ${{ github.job_workflow_sha }}
+          path: framework
+      - name: Framework checkout must be the pinned commit
+        env:
+          PINNED: ${{ github.job_workflow_sha }}
+        run: |
+          test -n "$PINNED" || { echo "job_workflow_sha is empty: cannot prove the framework commit"; exit 1; }
+          actual="$(git -C framework rev-parse HEAD)"
+          test "$actual" = "$PINNED" || { echo "framework is at $actual, expected $PINNED"; exit 1; }
+          echo "framework pinned at $actual"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Read and validate the policy
+        id: p
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 -I framework/checks/policy.py resolve app >> "$GITHUB_OUTPUT"
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -56,7 +91,33 @@ jobs:
           python -m pip install --no-cache-dir pip-audit
           pip-audit --disable-pip --no-deps -r requirements-dev.lock
 
+  deps-policy:
+    needs: policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: ${{ github.job_workflow_sha }}
+          path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Every dependency is on the allowlist
+        working-directory: app
+        env:
+          DEP_ALLOWED: ${{ needs.policy.outputs.dep_allowed }}
+          DEP_FILES: ${{ needs.policy.outputs.dep_files }}
+        run: python3 -I ../framework/checks/deps_policy.py
+
   verify-offline:
+    needs: policy
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -68,7 +129,7 @@ jobs:
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: main
+          ref: ${{ github.job_workflow_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
@@ -79,7 +140,10 @@ jobs:
           python -m pip download --no-cache-dir --only-binary=:all: -r requirements-dev.lock -d wheelhouse
       - name: Run tests in the sandbox (no network, no secrets, read-only source)
         env:
-          MIN_COVERAGE: ${{ inputs.min-coverage }}
+          MIN_COVERAGE: ${{ needs.policy.outputs.min_coverage }}
+          POLICY_PACKAGE: ${{ needs.policy.outputs.package }}
+          POLICY_ORACLE_CSV: ${{ needs.policy.outputs.oracle_csv }}
+          POLICY_ORACLE_PREFIX: ${{ needs.policy.outputs.oracle_prefix }}
           PY_IMAGE: python:${{ inputs.python-version }}-slim
         run: |
           docker run --rm \
@@ -88,12 +152,14 @@ jobs:
             --memory 1g --cpus 1 --pids-limit 256 \
             --user 1000:1000 \
             -e HOME=/tmp -e EXPECT_SANDBOX=1 -e PYTHONDONTWRITEBYTECODE=1 \
-            -e COVERAGE_FILE=/tmp/.coverage -e MIN_COVERAGE \
+            -e COVERAGE_FILE=/tmp/.coverage \
+            -e MIN_COVERAGE -e POLICY_PACKAGE -e POLICY_ORACLE_CSV -e POLICY_ORACLE_PREFIX \
             -v "$PWD/app:/work:ro" -v "$PWD/framework/checks:/checks:ro" -w /work \
             "$PY_IMAGE" \
             bash -c 'pip install --no-cache-dir --no-index --find-links wheelhouse --target /tmp/deps -r requirements-dev.lock && PYTHONPATH=/tmp/deps python /checks/run_tests.py'
 
   traceability:
+    needs: policy
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
@@ -110,7 +176,7 @@ jobs:
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: main
+          ref: ${{ github.job_workflow_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
@@ -120,10 +186,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          APPROVERS: ${{ inputs.intent-approvers }}
+          APPROVERS: ${{ needs.policy.outputs.approvers }}
         run: python framework/checks/traceability.py app/tests
 
   pr-size:
+    needs: policy
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -137,11 +204,15 @@ jobs:
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: main
+          ref: ${{ github.job_workflow_sha }}
           path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
       - name: PR size norm
         working-directory: app
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          MAX_LINES: ${{ inputs.max-changed-lines }}
+          MAX_LINES: ${{ needs.policy.outputs.max_lines }}
+          SIZE_EXCLUDE: ${{ needs.policy.outputs.size_exclude }}
         run: python3 -I ../framework/checks/pr_size.py
