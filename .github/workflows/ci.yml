@@ -33,6 +33,7 @@ jobs:
       size_exclude: ${{ steps.p.outputs.size_exclude }}
       dep_files: ${{ steps.p.outputs.dep_files }}
       dep_allowed: ${{ steps.p.outputs.dep_allowed }}
+      protected: ${{ steps.p.outputs.protected }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -238,3 +239,32 @@ jobs:
           MAX_LINES: ${{ needs.policy.outputs.max_lines }}
           SIZE_EXCLUDE: ${{ needs.policy.outputs.size_exclude }}
         run: python3 -I ../framework/checks/pr_size.py
+
+  protected-paths:
+    needs: policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: app
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: vijay-ai-lab/ai-sdlc-framework
+          ref: ${{ needs.policy.outputs.framework_sha }}
+          path: framework
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Agent pull requests do not change protected paths
+        working-directory: app
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          PROTECTED: ${{ needs.policy.outputs.protected }}
+        run: python3 -I ../framework/checks/protected_paths.py
