@@ -19,7 +19,11 @@ jobs:
   policy:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
     outputs:
+      framework_sha: ${{ steps.pin.outputs.sha }}
       min_coverage: ${{ steps.p.outputs.min_coverage }}
       max_lines: ${{ steps.p.outputs.max_lines }}
       approvers: ${{ steps.p.outputs.approvers }}
@@ -35,17 +39,35 @@ jobs:
           persist-credentials: false
           path: app
           fetch-depth: 0
+      - name: Find the pinned framework commit (from the run's identity token)
+        id: pin
+        env:
+          EXPECT_REPO: vijay-ai-lab/ai-sdlc-framework
+        run: |
+          python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
+          import base64, json, os, re, sys, urllib.request
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=framework-pin"
+          req = urllib.request.Request(url, headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          token = json.load(urllib.request.urlopen(req, timeout=30))["value"]
+          payload = token.split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          sha, ref = claims.get("job_workflow_sha", ""), claims.get("job_workflow_ref", "")
+          repo = os.environ["EXPECT_REPO"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha) or not ref.startswith(repo + "/.github/workflows/"):
+              sys.exit("cannot prove the framework commit: sha=%r ref=%r" % (sha, ref))
+          print("sha=" + sha)
+          PY
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: ${{ github.job_workflow_sha }}
+          ref: ${{ steps.pin.outputs.sha }}
           path: framework
       - name: Framework checkout must be the pinned commit
         env:
-          PINNED: ${{ github.job_workflow_sha }}
+          PINNED: ${{ steps.pin.outputs.sha }}
         run: |
-          test -n "$PINNED" || { echo "job_workflow_sha is empty: cannot prove the framework commit"; exit 1; }
+          test -n "$PINNED" || { echo "pinned commit unknown"; exit 1; }
           actual="$(git -C framework rev-parse HEAD)"
           test "$actual" = "$PINNED" || { echo "framework is at $actual, expected $PINNED"; exit 1; }
           echo "framework pinned at $actual"
@@ -104,7 +126,7 @@ jobs:
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: ${{ github.job_workflow_sha }}
+          ref: ${{ needs.policy.outputs.framework_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
@@ -129,7 +151,7 @@ jobs:
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: ${{ github.job_workflow_sha }}
+          ref: ${{ needs.policy.outputs.framework_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
@@ -176,7 +198,7 @@ jobs:
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: ${{ github.job_workflow_sha }}
+          ref: ${{ needs.policy.outputs.framework_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
@@ -204,7 +226,7 @@ jobs:
         with:
           persist-credentials: false
           repository: vijay-ai-lab/ai-sdlc-framework
-          ref: ${{ github.job_workflow_sha }}
+          ref: ${{ needs.policy.outputs.framework_sha }}
           path: framework
       - uses: actions/setup-python@v5
         with:
