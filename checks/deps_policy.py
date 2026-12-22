@@ -11,7 +11,10 @@ import sys
 import tomllib
 from pathlib import Path
 
-import policy
+# python -I (used in CI) drops the script folder from sys.path; add the trusted framework folder back.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import policy  # noqa: E402
 
 REQ = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*==\s*[A-Za-z0-9.!+*_-]+\s*(;.*)?$")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
