@@ -17,6 +17,16 @@ POLICY_PATH = "policy/policy.toml"
 FLOOR_COVERAGE = 80  # an app may ask for more, never less
 CEILING_LINES = 600  # an app may ask for fewer, never more
 
+# Paths that an agent-authored pull request may never change. An app may add to this list
+# (policy [protected].extra), never remove from it. Patterns without a slash match the file
+# name at any depth; patterns with a slash match the whole path.
+PROTECTED_FLOOR = (
+    ".github/*", "policy/*", "CODEOWNERS", "AGENTS.md", "CLAUDE.md", "Makefile",
+    ".claude/*", ".githooks/*", ".husky/*", ".pre-commit-config.yaml",
+    "pyproject.toml", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "setup.py",
+    ".coveragerc", "ruff.toml", ".ruff.toml", "*.lock", "requirements*.in", "requirements*.txt",
+)
+
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 RELPATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
 PATTERN = re.compile(r"^[A-Za-z0-9_*./-]+$")
@@ -65,6 +75,13 @@ def validate(raw):
     gates = _table(raw, "gates", problems)
     approvals = _table(raw, "approvals", problems)
     deps = _table(raw, "dependencies", problems)
+    protected = raw.get("protected", {})
+    if not isinstance(protected, dict):
+        problems.append("[protected] must be a table")
+        protected = {}
+    extra = []
+    if "extra" in protected:
+        extra = _list(protected, "extra", PATTERN, problems, "protected", allow_empty=True)
     cfg = {
         "package": _str(project, "package", IDENT, problems, "project"),
         "smoke_module": _str(project, "smoke_module", IDENT, problems, "project"),
@@ -75,6 +92,7 @@ def validate(raw):
         "dep_files": _list(deps, "files", RELPATH, problems, "dependencies"),
         "dep_allowed": sorted({norm(n) for n in _list(deps, "allowed", PKG, problems, "dependencies")}),
     }
+    cfg["protected"] = sorted(set(PROTECTED_FLOOR) | set(extra) | set(cfg["dep_files"]))
     cov, lines = gates.get("min_coverage"), gates.get("max_changed_lines")
     if not isinstance(cov, int) or isinstance(cov, bool) or not FLOOR_COVERAGE <= cov <= 100:
         problems.append(f"gates.min_coverage must be an integer from {FLOOR_COVERAGE} to 100")
@@ -129,6 +147,7 @@ def outputs(cfg):
         "size_exclude": ",".join(cfg["size_exclude"]),
         "dep_files": ",".join(cfg["dep_files"]),
         "dep_allowed": ",".join(cfg["dep_allowed"]),
+        "protected": ",".join(cfg["protected"]),
     }
 
 
