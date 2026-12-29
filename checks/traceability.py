@@ -68,6 +68,22 @@ def api(path):
         return json.load(response)
 
 
+def docs_only(paths):
+    """True when a pull request changes nothing but Markdown files directly under docs/."""
+    return bool(paths) and all(re.fullmatch(r"docs/[A-Za-z0-9_-]+\.md", p) for p in paths)
+
+
+def pr_files(number):
+    paths, page = [], 1
+    while batch := api(f"pulls/{number}/files?per_page=100&page={page}"):
+        for item in batch:
+            paths.append(item["filename"])
+            if item.get("previous_filename"):
+                paths.append(item["previous_filename"])
+        page += 1
+    return paths
+
+
 def fail(message):
     print(f"TRACEABILITY FAIL: {message}")
     return 1
@@ -91,6 +107,9 @@ def main():
     approvers = set(os.environ["APPROVERS"].replace(",", " ").split())
     if not approved(comments, approvers, digest(items)):
         return fail(f"an approver must comment on #{issue}: ac-approved: {digest(items)}")
+    if docs_only(pr_files(os.environ["PR_NUMBER"])):
+        print("documents only: issue approved, no tests needed")
+        return 0
     gaps = missing(issue, len(items), test_names(sys.argv[1]))
     if gaps:
         return fail("no test for " + ", ".join(f"test_ac{issue}_{k}_*" for k in gaps))
