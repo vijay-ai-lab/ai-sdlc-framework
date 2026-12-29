@@ -195,6 +195,7 @@ jobs:
         with:
           persist-credentials: false
           path: app
+          fetch-depth: 0
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -211,6 +212,13 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           APPROVERS: ${{ needs.policy.outputs.approvers }}
         run: python framework/checks/traceability.py app/tests
+      - name: Work traces to approved requirements
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python framework/checks/requirements_trace.py app
 
   pr-size:
     needs: policy
